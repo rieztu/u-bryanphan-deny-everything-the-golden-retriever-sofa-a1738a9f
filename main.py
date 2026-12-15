@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """Deny Everything: The Golden Retriever Sofa.
 
-One editorial-cartoon PNG, drawn procedurally with Pillow: a golden
-retriever sits proudly and perfectly calm in the middle of an exploded
-sofa cushion, white stuffing everywhere. No caption -- the torn seams,
-the fluff, the posture and the face tell the whole story.
+One editorial-cartoon PNG, drawn procedurally with the Python standard
+library only (own bytearray rasterizer, supersampled, PNG written via
+zlib/struct): a golden retriever sits proudly and perfectly calm in the
+middle of an exploded sofa cushion, white stuffing everywhere. No
+caption -- the torn seams, the fluff, the posture and the face tell the
+whole story.
 """
 import math
 import os
 import random
-
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
 W, H = 1600, 1200
-SS = 2
-img = Image.new("RGB", (W * SS, H * SS), (247, 232, 203))
-d = ImageDraw.Draw(img, "RGBA")
+SS = 2  # supersampling factor; box-downscaled at the end
+CW, CH = W * SS, H * SS
+pixels = bytearray(CW * CH * 3)
 rng = random.Random(20261215)
 
 # palette
@@ -28,66 +30,136 @@ RUG_D = (150, 66, 60)
 SOFA = (74, 128, 132)
 SOFA_D = (54, 102, 108)
 SOFA_L = (98, 152, 154)
+SOFA_UNDER = (138, 190, 192)  # pale underside of ripped fabric
 SOFA_XD = (40, 80, 86)
 FLUFF = (255, 252, 244)
 FLUFF_S = (228, 222, 206)
-FLUFF_D = (198, 190, 168)
+FLUFF_CURL = (216, 208, 188)
 GOLD = (233, 168, 76)
 GOLD_D = (201, 128, 44)
 GOLD_XD = (168, 100, 32)
+GOLD_L = (240, 186, 102)
 CREAM = (255, 238, 205)
 INK = (58, 40, 28)
-PINK = (238, 150, 150)
+WHITE = (255, 252, 244)
+BLUSH = (242, 182, 150)
+SHADOW = (146, 96, 74)
 
 
-def s(v):
-    return v * SS
+# ---------------------------------------------------------------- raster
+def span(y, x0, x1, color):
+    """Fill one horizontal run in supersampled coordinates."""
+    if y < 0 or y >= CH:
+        return
+    x0 = max(0, x0)
+    x1 = min(CW, x1)
+    if x1 <= x0:
+        return
+    i = (y * CW + x0) * 3
+    pixels[i:i + (x1 - x0) * 3] = bytes(color) * (x1 - x0)
 
 
-def box(x0, y0, x1, y1):
-    return [s(x0), s(y0), s(x1), s(y1)]
+def rect(x0, y0, x1, y1, color):
+    for y in range(int(y0 * SS), int(y1 * SS)):
+        span(y, int(x0 * SS), int(x1 * SS), color)
+
+
+def _ellipse_fill(cx, cy, rx, ry, color):
+    cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+    if rx <= 0 or ry <= 0:
+        return
+    for y in range(int(cy - ry), int(cy + ry) + 1):
+        t = (y - cy) / ry
+        if -1.0 <= t <= 1.0:
+            dx = rx * math.sqrt(1.0 - t * t)
+            span(y, int(cx - dx), int(cx + dx) + 1, color)
 
 
 def ell(cx, cy, rx, ry, fill, outline=None, width=4):
-    d.ellipse(box(cx - rx, cy - ry, cx + rx, cy + ry), fill=fill,
-              outline=outline, width=s(width) if outline else 1)
+    if outline is not None:
+        _ellipse_fill(cx, cy, rx, ry, outline)
+        _ellipse_fill(cx, cy, rx - width, ry - width, fill)
+    else:
+        _ellipse_fill(cx, cy, rx, ry, fill)
+
+
+def _rrect_fill(x0, y0, x1, y1, r, color):
+    r = min(r, (x1 - x0) / 2, (y1 - y0) / 2)
+    rect(x0 + r, y0, x1 - r, y1, color)
+    rect(x0, y0 + r, x1, y1 - r, color)
+    for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                   (x0 + r, y1 - r), (x1 - r, y1 - r)):
+        _ellipse_fill(cx, cy, r, r, color)
 
 
 def rrect(x0, y0, x1, y1, r, fill, outline=None, width=5):
-    d.rounded_rectangle(box(x0, y0, x1, y1), radius=s(r), fill=fill,
-                        outline=outline, width=s(width) if outline else 1)
+    if outline is not None:
+        _rrect_fill(x0, y0, x1, y1, r, outline)
+        _rrect_fill(x0 + width, y0 + width, x1 - width, y1 - width,
+                    max(1, r - width), fill)
+    else:
+        _rrect_fill(x0, y0, x1, y1, r, fill)
+
+
+def seg(p, q, color, width):
+    dist = math.hypot(q[0] - p[0], q[1] - p[1])
+    steps = max(1, int(dist / max(1.0, width / 3.0)))
+    for i in range(steps + 1):
+        t = i / steps
+        _ellipse_fill(p[0] + (q[0] - p[0]) * t,
+                      p[1] + (q[1] - p[1]) * t,
+                      width / 2, width / 2, color)
+
+
+def line(pts, color, width=5):
+    for p, q in zip(pts, pts[1:]):
+        seg(p, q, color, width)
+
+
+def curve(p0, p1, p2, color, width=5):
+    prev = p0
+    for i in range(1, 41):
+        t = i / 40
+        pt = ((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0],
+              (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1])
+        seg(prev, pt, color, width)
+        prev = pt
+
+
+def arc(cx, cy, rx, ry, start_deg, end_deg, color, width=2):
+    steps = max(28, int((rx + ry) * abs(end_deg - start_deg) / 90))
+    for i in range(steps + 1):
+        a = math.radians(start_deg + (end_deg - start_deg) * i / steps)
+        _ellipse_fill(cx + rx * math.cos(a), cy + ry * math.sin(a),
+                      width / 2, width / 2, color)
 
 
 def poly(pts, fill, outline=None, width=4):
-    p = [(s(x), s(y)) for x, y in pts]
-    d.polygon(p, fill=fill)
-    if outline:
-        d.line(p + [p[0]], fill=outline, width=s(width), joint="curve")
+    scaled = [(x * SS, y * SS) for x, y in pts]
+    ys = [p[1] for p in scaled]
+    for y in range(int(min(ys)), int(max(ys)) + 1):
+        crossings = []
+        for (ax, ay), (bx, by) in zip(scaled, scaled[1:] + scaled[:1]):
+            if ay != by and min(ay, by) <= y < max(ay, by):
+                crossings.append(ax + (y - ay) * (bx - ax) / (by - ay))
+        crossings.sort()
+        for a, b in zip(crossings[::2], crossings[1::2]):
+            span(y, int(a), int(b) + 1, fill)
+    if outline is not None:
+        line(list(pts) + [pts[0]], outline, width)
 
 
-def line(pts, fill, width=5):
-    d.line([(s(x), s(y)) for x, y in pts], fill=fill, width=s(width),
-           joint="curve")
-
-
-def curve(p0, p1, p2, fill, width=5):
-    pts = []
-    for i in range(41):
-        t = i / 40
-        pts.append(((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0],
-                    (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]))
-    line(pts, fill, width)
-
-
+# ---------------------------------------------------------------- pieces
 def fluff(cx, cy, r, seed, shadow=True):
     """A cloud of cushion stuffing: overlapping lobes, shaded underside."""
-    r_ = random.Random(seed)
+    local = random.Random(seed)
     lobes = []
     for _ in range(9):
-        a = r_.uniform(0, math.tau)
-        dist = r_.uniform(0, r * 0.55)
-        lobes.append((cx + dist * math.cos(a), cy + dist * math.sin(a) * 0.7,
-                      r * r_.uniform(0.42, 0.68)))
+        a = local.uniform(0, math.tau)
+        dist = local.uniform(0, r * 0.55)
+        lobes.append((cx + dist * math.cos(a),
+                      cy + dist * math.sin(a) * 0.7,
+                      r * local.uniform(0.42, 0.68)))
     if shadow:
         for x, y, lr in lobes:
             ell(x, y + lr * 0.28, lr, lr * 0.82, FLUFF_S)
@@ -95,11 +167,10 @@ def fluff(cx, cy, r, seed, shadow=True):
         ell(x, y, lr, lr * 0.85, FLUFF)
     # a few faint curls so it reads as stuffing, not snow
     for x, y, lr in lobes[::4]:
-        d.arc(box(x - lr * 0.4, y - lr * 0.22, x + lr * 0.4, y + lr * 0.4),
-              start=210, end=430, fill=(216, 208, 188), width=s(2))
+        arc(x, y + lr * 0.09, lr * 0.4, lr * 0.31, 210, 430, FLUFF_CURL, 2)
 
 
-def torn_flap(cx, cy, w, h, angle, fill=SOFA_L):
+def torn_flap(cx, cy, w, h, angle, fill=SOFA_UNDER):
     """Jagged triangle of ripped cushion fabric pointing outward."""
     a = math.radians(angle)
     ux, uy = math.cos(a), math.sin(a)
@@ -129,17 +200,18 @@ def stitches(x0, y0, x1, y1, n=9):
 
 
 def room():
-    d.rectangle(box(0, 0, W, 880), fill=WALL)
-    d.rectangle(box(0, 880, W, H), fill=FLOOR)
+    rect(0, 0, W, 880, WALL)
+    rect(0, 880, W, H, FLOOR)
     for x in range(0, W, 200):
         line([(x, 880), (x - 60, H)], FLOOR_D, 4)
     line([(0, 980), (W, 980)], FLOOR_D, 4)
     line([(0, 1090), (W, 1090)], FLOOR_D, 4)
-    d.rectangle(box(0, 852, W, 884), fill=WALL_D)
+    rect(0, 852, W, 884, WALL_D)
     # crooked picture frame: even the wall art gave up
     cx, cy, w, h, ang = 238, 238, 250, 190, math.radians(-7)
     corners = []
-    for dx, dy in ((-w/2, -h/2), (w/2, -h/2), (w/2, h/2), (-w/2, h/2)):
+    for dx, dy in ((-w / 2, -h / 2), (w / 2, -h / 2),
+                   (w / 2, h / 2), (-w / 2, h / 2)):
         corners.append((cx + dx * math.cos(ang) - dy * math.sin(ang),
                         cy + dx * math.sin(ang) + dy * math.cos(ang)))
     poly(corners, (255, 248, 230), INK, 7)
@@ -154,9 +226,8 @@ def room():
     ell(800, 1042, 520, 88, (190, 100, 88))
 
 
-def sofa_back():
-    # shadow
-    ell(800, 1010, 620, 70, (0, 0, 0, 60))
+def sofa():
+    ell(800, 1010, 620, 70, SHADOW)
     # backrest
     rrect(215, 330, 1385, 800, 70, SOFA, SOFA_XD, 6)
     # two intact back cushions flanking the blast zone
@@ -220,21 +291,18 @@ def sofa_back():
 def dog():
     cx = 800
     # tail sweeping out to the right, tapered, unbothered
-    tail_pts = []
+    tail = []
     for i in range(26):
         t = i / 25
-        tail_pts.append(((1 - t) ** 2 * 950 + 2 * (1 - t) * t * 1160 + t * t * 1248,
-                         (1 - t) ** 2 * 850 + 2 * (1 - t) * t * 885 + t * t * 752,
-                         40 - 17 * t))
-    for x, y, r in tail_pts:
+        tail.append(((1 - t) ** 2 * 950 + 2 * (1 - t) * t * 1160 + t * t * 1248,
+                     (1 - t) ** 2 * 850 + 2 * (1 - t) * t * 885 + t * t * 752,
+                     40 - 17 * t))
+    for x, y, r in tail:
         ell(x, y, r + 3, (r + 3) * 0.9, GOLD_XD)
-    for x, y, r in tail_pts:
+    for x, y, r in tail:
         ell(x, y, r, r * 0.9, GOLD)
-    for i in range(20, 26):  # pale feathery tip
-        t = i / 25
-        x = (1 - t) ** 2 * 950 + 2 * (1 - t) * t * 1160 + t * t * 1248
-        y = (1 - t) ** 2 * 850 + 2 * (1 - t) * t * 885 + t * t * 752
-        ell(x, y, 24 - 6 * t, 20 - 5 * t, CREAM)
+    for x, y, r in tail[20:]:  # pale feathery tip
+        ell(x, y, r * 0.62, r * 0.52, CREAM)
     # haunches splayed either side, planted in the wreckage
     ell(cx - 205, 815, 125, 105, GOLD, GOLD_XD, 5)
     ell(cx + 205, 815, 125, 105, GOLD, GOLD_XD, 5)
@@ -267,30 +335,30 @@ def dog():
     ell(cx - 168, 425, 42, 105, GOLD_XD)
     ell(cx + 168, 425, 42, 105, GOLD_XD)
     ell(cx, 385, 178, 165, GOLD, GOLD_XD, 5)
-    ell(cx, 300, 130, 78, (240, 186, 102))         # forehead light
+    ell(cx, 300, 130, 78, GOLD_L)                  # forehead light
     # muzzle
     ell(cx, 472, 108, 80, CREAM, GOLD_XD, 4)
     ell(cx, 428, 46, 34, INK)                      # nose
-    ell(cx - 14, 418, 14, 9, (255, 255, 255, 190))
+    ell(cx - 14, 418, 14, 9, WHITE)
     line([(cx, 460), (cx, 486)], INK, 6)
     curve((cx, 486), (cx - 34, 508), (cx - 68, 494), INK, 6)
     curve((cx, 486), (cx + 34, 508), (cx + 68, 494), INK, 6)
     # one small tuft hanging from the corner of the mouth. Coincidence.
-    fluff(cx + 82, 512, 34, seed=32)
+    fluff(cx + 90, 520, 44, seed=32)
     # calm half-lidded eyes, looking straight at you. Nothing happened.
     for sx in (-1, 1):
         ex = cx + sx * 82
-        ell(ex, 378, 30, 30, (255, 252, 244), INK, 4)
+        ell(ex, 378, 30, 30, WHITE, INK, 4)
         ell(ex, 382, 16, 16, (96, 58, 30))
         ell(ex, 382, 8, 8, INK)
-        ell(ex + 5, 375, 4, 4, (255, 255, 255))
+        ell(ex + 5, 375, 4, 4, WHITE)
         poly([(ex - 34, 376), (ex + 34, 376), (ex + 30, 342),
               (ex - 30, 342)], GOLD)               # heavy relaxed lid
         line([(ex - 34, 374), (ex + 34, 374)], INK, 6)
         curve((ex - 38, 322), (ex, 306), (ex + 38, 322), GOLD_XD, 8)
     # cheek blush of pure composure
-    ell(cx - 128, 452, 30, 18, (244, 170, 140, 160))
-    ell(cx + 128, 452, 30, 18, (244, 170, 140, 160))
+    ell(cx - 128, 452, 30, 18, BLUSH)
+    ell(cx + 128, 452, 30, 18, BLUSH)
     # the crown: a blob of stuffing perched on his head
     fluff(cx + 58, 218, 62, seed=33)
 
@@ -319,15 +387,50 @@ def aftermath():
         fluff(x, y, rng.uniform(16, 30), seed=300 + i, shadow=False)
 
 
+# ---------------------------------------------------------------- output
+def downscale():
+    out = bytearray(W * H * 3)
+    stride = CW * 3
+    for y in range(H):
+        src = (y * SS) * stride
+        dst = y * W * 3
+        for x in range(W):
+            i = src + x * SS * 3
+            j = dst + x * 3
+            out[j] = (pixels[i] + pixels[i + 3] +
+                      pixels[i + stride] + pixels[i + stride + 3]) // 4
+            out[j + 1] = (pixels[i + 1] + pixels[i + 4] +
+                          pixels[i + stride + 1] +
+                          pixels[i + stride + 4]) // 4
+            out[j + 2] = (pixels[i + 2] + pixels[i + 5] +
+                          pixels[i + stride + 2] +
+                          pixels[i + stride + 5]) // 4
+    return bytes(out)
+
+
+def write_png(path, rgb):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = b"".join(b"\x00" + rgb[y * W * 3:(y + 1) * W * 3]
+                   for y in range(H))
+    blob = (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) +
+            chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(blob)
+
+
 def main():
     room()
-    sofa_back()
+    sofa()
     dog()
     aftermath()
-    out = img.resize((W, H), Image.LANCZOS)
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(out_dir, exist_ok=True)
-    out.save(os.path.join(out_dir, "entry.png"))
+    write_png(os.path.join(out_dir, "entry.png"), downscale())
 
 
 if __name__ == "__main__":

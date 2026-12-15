@@ -9,7 +9,8 @@ bounty
 https://make.fun/bounty/u-bryanphan-deny-everything-the-golden-retriever-sofa-a1738a9f
 
 A single-frame editorial cartoon, drawn by a deterministic Python program
-with Pillow: a golden retriever sits proudly in the middle of an exploded
+using only the Python standard library (its own rasterizer):
+a golden retriever sits proudly in the middle of an exploded
 sofa cushion, front paws together, chin up, half-lidded eyes locked on the
 viewer. White stuffing covers the sofa, the rug and the floor, tufts still
 drift through the air, torn seams gape on every cushion — and one small
